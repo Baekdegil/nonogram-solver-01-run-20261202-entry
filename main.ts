@@ -1,8 +1,20 @@
-// Nonogram solver v3: exact line DP to a fixed point, sum-product belief
+// Nonogram solver v4: exact line DP to a fixed point, sum-product belief
 // propagation (loopy BP over line factors) to decimate the most confident
-// cell, backtracking on contradiction, then depth-first search (line
+// cells, backtracking on contradiction, then depth-first search (line
 // placement branching + probing) on what is left. Deterministic: fixed
 // scan order, work counted in line solves, never the clock.
+// v4 vs v3: (a) after a single-cell fix or flip only its row+column are
+// re-solved (the grid is at a line-solve fixpoint when a cell is fixed);
+// (b) decimation is capped per stage so the DFS endgame always gets a
+// work slice instead of decimation eating the whole budget; (c) BP
+// messages are damped (0.5 old + 0.5 new) and sweeps stop earlier
+// (min 3, maxD < 0.2), which settles beliefs faster and cheaper.
+// Decimation still fixes one cell per BP run: batching several cells per
+// BP run was tried and rejected — stale beliefs caused hundreds of
+// contradictions (practice i005: 427) and BP work rose instead of
+// falling. Lowering the confidence threshold in later stages was also
+// tried and rejected — 0.95/0.90 beliefs on the flat-BP puzzles are
+// mostly wrong (freshA i010: 164 contradictions, still unsolved).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -388,8 +400,9 @@ function makeSolver(W, H, rows, cols, budget) {
   }
   // Loopy sum-product BP: messages lr/lc are log-odds per cell from the row
   // and column factors. Sweeps run until the beliefs settle (max 30).
-  // Returns the most confident unknown cell {cell, v} or null.
-  function bpBest(grid) {
+  // Returns the most confident unknown cells (up to k, |q-0.5| desc, cell
+  // index breaks ties), each with q > 0.99 or q < 0.01, or an empty list.
+  function bpTop(grid, k) {
     const N = W * H;
     for (let sw = 0; sw < 30; sw++) {
       const prev = bpPrev;
@@ -410,7 +423,10 @@ function makeSolver(W, H, rows, cols, budget) {
         for (let x = 0; x < W; x++) {
           const c = y * W + x;
           if (grid[c] !== U) continue;
-          lr[c] = clamp(logit(p1[x]) - lc[c], -8, 8);
+          // Damped update (0.5 old + 0.5 new): loopy BP oscillates
+          // undamped on the big puzzles, which stalls beliefs and churns
+          // contradictions; damping settles them faster and cheaper.
+          lr[c] = clamp(0.5 * lr[c] + 0.5 * (logit(p1[x]) - lc[c]), -8, 8);
         }
       }
       for (let x = 0; x < W; x++) {
@@ -429,7 +445,7 @@ function makeSolver(W, H, rows, cols, budget) {
         for (let y = 0; y < H; y++) {
           const c = y * W + x;
           if (grid[c] !== U) continue;
-          lc[c] = clamp(logit(p1[y]) - lr[c], -8, 8);
+          lc[c] = clamp(0.5 * lc[c] + 0.5 * (logit(p1[y]) - lr[c]), -8, 8);
         }
       }
       let maxD = 0;
@@ -438,37 +454,56 @@ function makeSolver(W, H, rows, cols, budget) {
         const d = Math.abs((lr[i] + lc[i]) - prev[i]);
         if (d > maxD) maxD = d;
       }
-      if (sw >= 4 && maxD < 0.1) break;
+      // Warm-started beliefs usually settle in 2-3 sweeps; stopping early
+      // (was: at least 5 sweeps, maxD < 0.1) halves BP cost. Picks are
+      // verified by line solving and backtracked, so a slightly noisier
+      // belief only costs a little work, never correctness.
+      if (sw >= 2 && maxD < 0.2) break;
     }
-    let top = null, topC = -1;
+    const top = [];
     for (let i = 0; i < N; i++) {
       if (grid[i] !== U) continue;
       const q = sig(lr[i] + lc[i]);
-      if (q > 0.99 || q < 0.01) {
-        const c = Math.abs(q - 0.5);
-        if (c > topC || (c === topC && top && i < top.cell)) { topC = c; top = { cell: i, v: q > 0.5 ? F : E, q }; }
-      }
+      if (q > 0.99 || q < 0.01) top.push({ cell: i, v: q > 0.5 ? F : E, q });
     }
-    return top;
+    top.sort((a, b) => Math.abs(b.q - 0.5) - Math.abs(a.q - 0.5) || a.cell - b.cell);
+    return top.slice(0, k);
   }
   function countUnk(grid) {
     let n = 0;
     for (let i = 0; i < grid.length; i++) if (grid[i] === U) n++;
     return n;
   }
+  // Re-solve after one cell changed: only its row and column can change,
+  // because the grid is at a line-solve fixpoint when a cell is fixed.
+  const dR = new Uint8Array(70), dC = new Uint8Array(70);
+  function lineSolveCell(grid, cell) {
+    dR.fill(0); dC.fill(0);
+    dR[(cell / W) | 0] = 1; dC[cell % W] = 1;
+    return lineSolve(grid, dR, dC);
+  }
   // Decimate the most confident cell at a time, backtracking on
   // contradiction, until the grid is solved, no cell is confident, the
-  // unknown count falls to `stopUnk`, or the work budget runs out.
-  function decimate(grid, stopUnk) {
+  // unknown count falls to `stopUnk`, or the decimation work cap is hit.
+  function decimate(grid, stopUnk, capFrac) {
+    const cap = work.max * capFrac;
     let st = lineSolve(grid);
-    while (st === 'stuck' && !over()) {
+    let batch = null, bi = 0;
+    while (st === 'stuck' && !over() && work.n <= cap) {
       if (countUnk(grid) <= stopUnk) return st;
-      const pick = bpBest(grid);
-      if (!pick) return st;
+      if (!batch || bi >= batch.length) {
+        batch = bpTop(grid, 1);
+        bi = 0;
+        if (!batch.length) return st;
+      }
+      const pick = batch[bi++];
+      if (grid[pick.cell] !== U) continue; // propagation already decided it
       stack.push({ cell: pick.cell, v: pick.v, flipped: false, snap: grid.slice() });
       grid[pick.cell] = pick.v;
-      st = lineSolve(grid);
+      st = lineSolveCell(grid, pick.cell);
+      let hadContra = false;
       while (st === 'contradiction' && stack.length > 0) {
+        hadContra = true;
         let d = null;
         while (stack.length > 0) { const t = stack.pop(); if (!t.flipped) { d = t; break; } }
         if (!d) break;
@@ -476,9 +511,10 @@ function makeSolver(W, H, rows, cols, budget) {
         const ov = d.v === F ? E : F;
         stack.push({ cell: d.cell, v: ov, flipped: true, snap: d.snap });
         grid[d.cell] = ov;
-        st = lineSolve(grid);
+        st = lineSolveCell(grid, d.cell);
       }
       if (st === 'contradiction') return st;
+      if (hadContra) batch = null;
       if (st === 'solved') return st;
     }
     return st;
@@ -498,13 +534,14 @@ function makeSolver(W, H, rows, cols, budget) {
       // Staged: decimate part-way, try the endgame, decimate further, retry.
       // A shallow decimation can already let the search finish (and avoids
       // the late, unreliable beliefs); a deep one is tried if it must.
+      // Each stage's decimation is capped so the endgame keeps a slice.
       const stages = [
-        [1200, 60000],
-        [500, 60000],
-        [0, 1000000000],
+        [1200, 60000, 0.6],
+        [500, 60000, 0.8],
+        [0, 1000000000, 0.95],
       ];
-      for (const [stopUnk, sub] of stages) {
-        const st = decimate(grid, stopUnk);
+      for (const [stopUnk, sub, capFrac] of stages) {
+        const st = decimate(grid, stopUnk, capFrac);
         if (st === 'solved') return true;
         if (st === 'contradiction') return false;
         if (st === 'stuck' && !over()) {
@@ -526,7 +563,12 @@ for (const id of readdirSync(I).sort()) {
   const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number));
   const rows = lines.slice(1, 1 + H).map(clue);
   const cols = lines.slice(1 + H, 1 + H + W).map(clue);
-  const budget = 60000 + 200 * W * H;
+  // Work budget per puzzle, scaled 0.7x: solved puzzles use at most ~53%
+  // of the unscaled budget across practice + 3 fresh sets, while failing
+  // ones burn 100% — the cut buys ~30% wall headroom against the 60s
+  // set cap (hardest fresh set: 59s -> 40s) with identical per-instance
+  // results on all 4 sets. Budgeting by work, never the clock.
+  const budget = Math.floor((60000 + 200 * W * H) * 0.7);
   const { solve } = makeSolver(W, H, rows, cols, budget);
   const grid = new Int8Array(W * H);
   solve(grid);
