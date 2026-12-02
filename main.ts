@@ -1,6 +1,8 @@
-// Nonogram solver v2: exact line DP to a fixed point, then depth-first search
-// branching on the unsolved line with the fewest feasible placements.
-// Deterministic: fixed scan order, work counted in line solves, never the clock.
+// Nonogram solver v3: exact line DP to a fixed point, sum-product belief
+// propagation (loopy BP over line factors) to decimate the most confident
+// cell, backtracking on contradiction, then depth-first search (line
+// placement branching + probing) on what is left. Deterministic: fixed
+// scan order, work counted in line solves, never the clock.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -24,7 +26,7 @@ function solveLine(line, clue, out) {
   const noF = (a, b) => fPre[b] - fPre[a] === 0;
   const fwd = sFwd;
   for (let i = 0; i <= L; i++) fwd[i] = noF(0, i) ? 1 : 0;
-  for (let j = 1; j <= k; j++) fwd[j * W] = 0; // no blocks fit in 0 cells
+  for (let j = 1; j <= k; j++) fwd[j * W] = 0;
   for (let j = 1; j <= k; j++) {
     const len = clue[j - 1];
     for (let i = 1; i <= L; i++) {
@@ -40,7 +42,7 @@ function solveLine(line, clue, out) {
   if (fwd[k * W + L] !== 1) return false;
   const bwd = sBwd;
   for (let i = 0; i <= L; i++) bwd[k * W + i] = noF(i, L) ? 1 : 0;
-  for (let j = 0; j < k; j++) bwd[j * W + L] = 0; // blocks left fit nowhere past the end
+  for (let j = 0; j < k; j++) bwd[j * W + L] = 0;
   for (let j = k - 1; j >= 0; j--) {
     const len = clue[j];
     for (let i = L - 1; i >= 0; i--) {
@@ -113,7 +115,6 @@ function countPlacements(line, clue, cap) {
 }
 
 // Enumerate every placement of clue consistent with line (at most cap).
-// Each placement is an Int8Array of F/E over the line.
 function enumPlacements(line, clue, out, cap) {
   const L = line.length, k = clue.length;
   const cur = new Int8Array(L).fill(E);
@@ -140,8 +141,63 @@ function enumPlacements(line, clue, out, cap) {
   })(0, 0);
 }
 
-const THRESH = 64; // max placements for line branching
-const PROBE_MAX = 8192; // probe only tight lines
+// Weighted forward-backward: P(cell filled) under clue, weights w0/w1 per cell.
+// Scratch buffers reused; F[j][0] and B[j][L] are zeroed (they are not
+// written by the recurrences and would otherwise carry stale values).
+const mF = new Float64Array(36 * 71), mB = new Float64Array(36 * 71);
+const mW1Pre = new Float64Array(72), mZ1 = new Int32Array(72);
+const mP1 = new Float64Array(71);
+function lineMarginalsProb(clue, L, w0, w1) {
+  const k = clue.length, Wd = L + 1;
+  mW1Pre[0] = 1; mZ1[0] = 0;
+  for (let i = 0; i < L; i++) { mW1Pre[i + 1] = mW1Pre[i] * w1[i]; mZ1[i + 1] = mZ1[i] + (w1[i] === 0 ? 1 : 0); }
+  const blockW = (a, b) => (mZ1[b] - mZ1[a] > 0 ? 0 : mW1Pre[b] / mW1Pre[a]);
+  const F = mF, B = mB;
+  let prod = 1;
+  for (let i = 0; i <= L; i++) { F[i] = prod; prod *= w0[i]; }
+  for (let j = 1; j <= k; j++) F[j * Wd] = 0;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1], base = j * Wd, pv = (j - 1) * Wd;
+    for (let i = 1; i <= L; i++) {
+      let v = F[base + i - 1] * w0[i - 1];
+      const s = i - len;
+      if (s >= 0) {
+        const pre = s === 0 ? (j === 1 ? 1 : 0) : F[pv + s - 1] * w0[s - 1];
+        v += pre * blockW(s, i);
+      }
+      F[base + i] = v;
+    }
+  }
+  const total = F[k * Wd + L];
+  if (!(total > 0) || !isFinite(total)) return null;
+  prod = 1;
+  for (let i = L; i >= 0; i--) { B[k * Wd + i] = prod; if (i > 0) prod *= w0[i - 1]; }
+  for (let j = 0; j < k; j++) B[j * Wd + L] = 0;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j], base = j * Wd, nx = (j + 1) * Wd;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = B[base + i + 1] * w0[i];
+      const e = i + len;
+      if (e <= L) {
+        const suf = e === L ? B[nx + L] : B[nx + e + 1] * w0[e];
+        v += blockW(i, e) * suf;
+      }
+      B[base + i] = v;
+    }
+  }
+  for (let i = 0; i < L; i++) {
+    let pe = 0;
+    for (let j = 0; j <= k; j++) pe += F[j * Wd + i] * w0[i] * B[j * Wd + i + 1];
+    mP1[i] = 1 - pe / total;
+  }
+  return mP1;
+}
+const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+const sig = (l) => 1 / (1 + Math.exp(-clamp(l, -30, 30)));
+const logit = (q) => Math.log(clamp(q, 1e-9, 1 - 1e-9) / (1 - clamp(q, 1e-9, 1 - 1e-9)));
+
+const THRESH = 64;
+const PROBE_MAX = 8192;
 
 function makeSolver(W, H, rows, cols, budget) {
   const work = { n: 0, max: budget };
@@ -149,7 +205,10 @@ function makeSolver(W, H, rows, cols, budget) {
   const rowBuf = new Int8Array(W), rowOut = new Int8Array(W);
   const colBuf = new Int8Array(H), colOut = new Int8Array(H);
   const sRowU = new Int32Array(70), sColU = new Int32Array(70);
-  // Line-solve grid in place to a fixed point. 'solved' | 'stuck' | 'contradiction'
+  const mW0 = new Float64Array(71), mW1 = new Float64Array(71);
+  const lr = new Float64Array(W * H), lc = new Float64Array(W * H);
+  const bpPrev = new Float64Array(W * H);
+  const stack = []; // decimation decisions {cell, v, flipped, snap}
   function lineSolve(grid, dr, dc) {
     const rD = dr || new Uint8Array(H).fill(1);
     const cD = dc || new Uint8Array(W).fill(1);
@@ -181,8 +240,6 @@ function makeSolver(W, H, rows, cols, budget) {
       }
     }
     for (let i = 0; i < grid.length; i++) if (grid[i] === U) return 'stuck';
-    // Full lines are skipped above, so a full grid is solved only if every
-    // line still fits its clue.
     for (let y = 0; y < H; y++) {
       const got = [];
       let run = 0;
@@ -205,8 +262,6 @@ function makeSolver(W, H, rows, cols, budget) {
     }
     return 'solved';
   }
-  // Pick the branch line: fewest placements among near-min-unknown lines.
-  // Returns {row, col, c} for line branching, or {cell} for cell fallback.
   function pickLine(grid) {
     let minU = Infinity, fCell = -1;
     for (let y = 0; y < H; y++) {
@@ -245,7 +300,6 @@ function makeSolver(W, H, rows, cols, budget) {
     if (best && bestC <= THRESH) return best;
     return { row: -1, col: -1, c: Infinity, cell: fCell };
   }
-  // Trial: set one cell, line-solve the copy from its dirty lines.
   function trial(grid, cell, v) {
     const g = grid.slice();
     g[cell] = v;
@@ -253,8 +307,6 @@ function makeSolver(W, H, rows, cols, budget) {
     dr[(cell / W) | 0] = 1; dc[cell % W] = 1;
     return { g, st: lineSolve(g, dr, dc) };
   }
-  // Probe the branch line's unknown cells, one pass, both values each.
-  // Returns 'solved' | 'contradiction' | 'changed' | 'stuck'.
   function probeLine(grid, pick) {
     const cells = [];
     if (pick.row >= 0) {
@@ -298,15 +350,12 @@ function makeSolver(W, H, rows, cols, budget) {
       const pr = probeLine(grid, pick);
       if (pr === 'solved') return true;
       if (pr === 'contradiction') return false;
-      if (pr === 'changed') {
-          return search(grid, undefined, undefined, depth);
-      }
+      if (pr === 'changed') return search(grid, undefined, undefined, depth);
       if (over()) return false;
     }
     if (pick.c <= THRESH) {
       const line = pick.row >= 0 ? rowBuf : colBuf;
       const clue = pick.row >= 0 ? rows[pick.row] : cols[pick.col];
-      const L = pick.row >= 0 ? W : H;
       if (pick.row >= 0) for (let x = 0; x < W; x++) line[x] = grid[pick.row * W + x];
       else for (let y = 0; y < H; y++) line[y] = grid[y * W + pick.col];
       const pls = [];
@@ -337,7 +386,136 @@ function makeSolver(W, H, rows, cols, budget) {
     }
     return false;
   }
-  return { search: (g) => search(g, undefined, undefined, 0), work };
+  // Loopy sum-product BP: messages lr/lc are log-odds per cell from the row
+  // and column factors. Sweeps run until the beliefs settle (max 30).
+  // Returns the most confident unknown cell {cell, v} or null.
+  function bpBest(grid) {
+    const N = W * H;
+    for (let sw = 0; sw < 30; sw++) {
+      const prev = bpPrev;
+      for (let i = 0; i < N; i++) prev[i] = lr[i] + lc[i];
+      for (let y = 0; y < H; y++) {
+        let hasU = false;
+        for (let x = 0; x < W; x++) if (grid[y * W + x] === U) { hasU = true; break; }
+        if (!hasU) continue;
+        for (let x = 0; x < W; x++) {
+          const c = y * W + x;
+          if (grid[c] === F) { mW0[x] = 0; mW1[x] = 1; }
+          else if (grid[c] === E) { mW0[x] = 1; mW1[x] = 0; }
+          else { const q = sig(lc[c]); mW0[x] = 1 - q; mW1[x] = q; }
+        }
+        if (++work.n > work.max) return null;
+        const p1 = lineMarginalsProb(rows[y], W, mW0, mW1);
+        if (!p1) continue;
+        for (let x = 0; x < W; x++) {
+          const c = y * W + x;
+          if (grid[c] !== U) continue;
+          lr[c] = clamp(logit(p1[x]) - lc[c], -8, 8);
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        let hasU = false;
+        for (let y = 0; y < H; y++) if (grid[y * W + x] === U) { hasU = true; break; }
+        if (!hasU) continue;
+        for (let y = 0; y < H; y++) {
+          const c = y * W + x;
+          if (grid[c] === F) { mW0[y] = 0; mW1[y] = 1; }
+          else if (grid[c] === E) { mW0[y] = 1; mW1[y] = 0; }
+          else { const q = sig(lr[c]); mW0[y] = 1 - q; mW1[y] = q; }
+        }
+        if (++work.n > work.max) return null;
+        const p1 = lineMarginalsProb(cols[x], H, mW0, mW1);
+        if (!p1) continue;
+        for (let y = 0; y < H; y++) {
+          const c = y * W + x;
+          if (grid[c] !== U) continue;
+          lc[c] = clamp(logit(p1[y]) - lr[c], -8, 8);
+        }
+      }
+      let maxD = 0;
+      for (let i = 0; i < N; i++) {
+        if (grid[i] !== U) continue;
+        const d = Math.abs((lr[i] + lc[i]) - prev[i]);
+        if (d > maxD) maxD = d;
+      }
+      if (sw >= 4 && maxD < 0.1) break;
+    }
+    let top = null, topC = -1;
+    for (let i = 0; i < N; i++) {
+      if (grid[i] !== U) continue;
+      const q = sig(lr[i] + lc[i]);
+      if (q > 0.99 || q < 0.01) {
+        const c = Math.abs(q - 0.5);
+        if (c > topC || (c === topC && top && i < top.cell)) { topC = c; top = { cell: i, v: q > 0.5 ? F : E, q }; }
+      }
+    }
+    return top;
+  }
+  function countUnk(grid) {
+    let n = 0;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === U) n++;
+    return n;
+  }
+  // Decimate the most confident cell at a time, backtracking on
+  // contradiction, until the grid is solved, no cell is confident, the
+  // unknown count falls to `stopUnk`, or the work budget runs out.
+  function decimate(grid, stopUnk) {
+    let st = lineSolve(grid);
+    while (st === 'stuck' && !over()) {
+      if (countUnk(grid) <= stopUnk) return st;
+      const pick = bpBest(grid);
+      if (!pick) return st;
+      stack.push({ cell: pick.cell, v: pick.v, flipped: false, snap: grid.slice() });
+      grid[pick.cell] = pick.v;
+      st = lineSolve(grid);
+      while (st === 'contradiction' && stack.length > 0) {
+        let d = null;
+        while (stack.length > 0) { const t = stack.pop(); if (!t.flipped) { d = t; break; } }
+        if (!d) break;
+        grid.set(d.snap);
+        const ov = d.v === F ? E : F;
+        stack.push({ cell: d.cell, v: ov, flipped: true, snap: d.snap });
+        grid[d.cell] = ov;
+        st = lineSolve(grid);
+      }
+      if (st === 'contradiction') return st;
+      if (st === 'solved') return st;
+    }
+    return st;
+  }
+  // Bounded endgame attempt: run the DFS with a sub-budget, then restore.
+  function trySearch(sub) {
+    const saveMax = work.max;
+    work.max = Math.min(work.max, work.n + sub);
+    const ok = search(gridRef, undefined, undefined, 0);
+    work.max = saveMax;
+    return ok;
+  }
+  let gridRef = null;
+  return {
+    solve(grid) {
+      gridRef = grid;
+      // Staged: decimate part-way, try the endgame, decimate further, retry.
+      // A shallow decimation can already let the search finish (and avoids
+      // the late, unreliable beliefs); a deep one is tried if it must.
+      const stages = [
+        [1200, 60000],
+        [500, 60000],
+        [0, 1000000000],
+      ];
+      for (const [stopUnk, sub] of stages) {
+        const st = decimate(grid, stopUnk);
+        if (st === 'solved') return true;
+        if (st === 'contradiction') return false;
+        if (st === 'stuck' && !over()) {
+          if (trySearch(sub)) return true;
+        }
+        if (over()) return false;
+      }
+      return false;
+    },
+    work,
+  };
 }
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -348,11 +526,10 @@ for (const id of readdirSync(I).sort()) {
   const clue = (l) => (l.trim() === '0' ? [] : l.trim().split(/\s+/).map(Number));
   const rows = lines.slice(1, 1 + H).map(clue);
   const cols = lines.slice(1 + H, 1 + H + W).map(clue);
-  // Work budget scales with puzzle area; deterministic, never the clock.
-  const budget = 20000 + 12 * W * H;
-  const { search } = makeSolver(W, H, rows, cols, budget);
+  const budget = 60000 + 200 * W * H;
+  const { solve } = makeSolver(W, H, rows, cols, budget);
   const grid = new Int8Array(W * H);
-  search(grid);
+  solve(grid);
   const out = [];
   for (let y = 0; y < H; y++) {
     let row = '';
